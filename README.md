@@ -40,3 +40,7 @@ it is briefly passed to the OS/browser opener and can be visible in process
 arguments before the web UI removes it from the address bar.
 
 For instructions how to build, see `Makefile`.
+
+Optional module-specific tray submenus are documented in
+[`docs/module-actions.md`](docs/module-actions.md). They are independent of the
+Python/Rust server choice and preserve start/stop for modules without a manifest.
