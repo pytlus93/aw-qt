@@ -103,6 +103,8 @@ click; changed actions must be selected again. There is no remote registration.
 
 ## Suggested actions
 
+Shared menu order and labels are **Running**, **Settings…**, **Status…**, **Logs…**, **About…**. Running is host-owned. The other stable action IDs are `configure`, `status`, `logs`, `about`; command arguments may differ by implementation. Omit unsupported actions and put module-specific explanations inside dialogs. Use the Unicode ellipsis consistently for actions opening a dialog. Preserve executable/bucket/module identities; presentation changes must not rename stored activity. Status distinguishes server reachability, producer state and observed delivery, and must not imply capabilities the module cannot verify.
+
 - Common: Configure…, Open logs, Connection status…, About/version.
 - VPN: Name connections…, Ignored VPNs…, Payload/privacy settings….
 - Calendar: Configure sources…, Last sync status…, Refresh now (through IPC).
