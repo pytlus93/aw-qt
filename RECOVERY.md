@@ -72,5 +72,9 @@ A preliminary broader run completed with 368 passed, 28 failed, 16 skipped and
 one deselected test. HTTP/dashboard/supporter tests cannot connect under this
 session's loopback restrictions. The deselected Windows autostart test is the
 separate known real-registry isolation defect; it is deliberately not mixed into
-this feature. A clean-master comparison is being recorded separately before
-attributing the broader failures. Full installer/platform acceptance is pending.
+this feature. Clean master at the exact base SHA was then tested in a separate
+worktree with the same dependencies and options: 351 passed, 28 failed, 16 skipped
+and one deselected. All 28 failing test identifiers match the preliminary feature
+run exactly. The final guarded-publication refinement was followed by another
+87-pass focused run; this comparison does not certify full HTTP compatibility.
+Full installer/platform acceptance is pending.
