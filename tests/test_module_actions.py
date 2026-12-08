@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from aw_qt.manager import Module
+from aw_qt.manager import Manager, Module
 from aw_qt.module_actions import ActionRunner, load_actions, manifest_path
 
 
@@ -211,8 +211,11 @@ def test_qt_menu_keeps_legacy_toggle_and_action_state(module, tmp_path):
             }
         ],
     )
+    with patch.object(Manager, "discover_modules"):
+        manager = Manager()
+    manager.modules = [legacy, module]
     tray = SimpleNamespace(
-        manager=SimpleNamespace(modules_bundled=[legacy, module], modules_system=[]),
+        manager=manager,
         _action_runner=ActionRunner(),
         _on_module_clicked=MagicMock(),
         _on_module_action=MagicMock(),
