@@ -9,7 +9,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Optional, Union
 from urllib.parse import urlencode
 
 import aw_core
@@ -20,7 +20,6 @@ from PyQt6.QtWidgets import (
     QApplication,
     QMenu,
     QMessageBox,
-    QPushButton,
     QSystemTrayIcon,
     QWidget,
 )
@@ -204,9 +203,6 @@ def _show_open_dir_error(path: str, details: str) -> None:
 
 
 class TrayIcon(QSystemTrayIcon):
-    MAX_AUTO_RESTARTS = 3
-    RESTART_WINDOW_SECONDS = 600  # 10 minutes
-
     # (probe sequence number, enabled), emitted from the autostart probe thread
     _autostart_probed = QtCore.pyqtSignal(int, bool)
 
@@ -232,7 +228,6 @@ class TrayIcon(QSystemTrayIcon):
         # Whether a module start/stop from the menu is saved to
         # autostart_modules (off when --autostart-modules overrides the config).
         self.persist_toggles = persist_toggles
-        self._restart_timestamps: Dict[str, List[float]] = {}
         self._autostart_action: Optional[QAction] = None
         self._autostart_probe_seq = 0
         self._autostart_probe_running = False
@@ -251,23 +246,6 @@ class TrayIcon(QSystemTrayIcon):
         self.activated.connect(self.on_activated)
 
         self._build_rootmenu()
-
-    def _recent_restart_count(self, module_name: str) -> int:
-        """Count restarts within the sliding time window."""
-        now = time.monotonic()
-        timestamps = self._restart_timestamps.get(module_name, [])
-        cutoff = now - self.RESTART_WINDOW_SECONDS
-        return sum(1 for t in timestamps if t > cutoff)
-
-    def _record_restart(self, module_name: str) -> None:
-        """Record a restart timestamp and prune old entries."""
-        now = time.monotonic()
-        cutoff = now - self.RESTART_WINDOW_SECONDS
-        timestamps = self._restart_timestamps.get(module_name, [])
-        # Prune old timestamps and add current
-        self._restart_timestamps[module_name] = [
-            t for t in timestamps if t > cutoff
-        ] + [now]
 
     def _refresh_autostart_action(self, force: bool = False) -> None:
         """Sync the menu item with the actual OS-level autostart state.
@@ -554,86 +532,31 @@ class TrayIcon(QSystemTrayIcon):
 
         self.setContextMenu(menu)
 
-        def show_module_failed_dialog(module: Module) -> None:
-            box = QMessageBox(self._parent)
-            box.setIcon(QMessageBox.Icon.Warning)
-            recent = self._recent_restart_count(module.name)
-            box.setText(
-                f"Module {module.name} quit unexpectedly"
-                + (
-                    f" after {recent} auto-restart attempts"
-                    f" in {self.RESTART_WINDOW_SECONDS // 60} minutes"
-                    if recent >= self.MAX_AUTO_RESTARTS
-                    else ""
-                )
-            )
-            box.setDetailedText(module.read_log(self.testing))
-
-            restart_button = QPushButton("Restart", box)
-
-            def on_manual_restart() -> None:
-                self._restart_timestamps.pop(module.name, None)
-                self.manager.restart(module)
-
-            restart_button.clicked.connect(on_manual_restart)
-            box.addButton(restart_button, QMessageBox.ButtonRole.AcceptRole)
-            box.setStandardButtons(QMessageBox.StandardButton.Cancel)
-
-            box.show()
-
         def rebuild_modules_menu() -> None:
             for action in modulesMenu.actions():
                 if action.isEnabled():
                     module: Module = action.data()
-                    alive = module.is_alive()
-                    action.setChecked(alive)
+                    requested = self.manager.wants_running(module) or module.is_alive()
+                    action.setChecked(requested)
 
             QtCore.QTimer.singleShot(2000, rebuild_modules_menu)
 
         QtCore.QTimer.singleShot(2000, rebuild_modules_menu)
 
         def check_module_status() -> None:
-            unexpected_exits = self.manager.get_unexpected_stops()
-            for module in unexpected_exits:
-                if module.exited_cleanly():
-                    # A clean exit (code 0) is intentional, not a crash — e.g.
-                    # aw-notify exits 0 while notifications are disabled by its
-                    # opt-in gate. Restarting it here would loop every interval.
-                    logger.info(
-                        f"Module {module.name} exited cleanly (exit 0); "
-                        "not auto-restarting"
-                    )
-                    module.clear_exited_process()
-                    # A clean exit ends the crash episode: drop the restart
-                    # history so a later single crash is not mistaken for a
-                    # repeated failure. Mirrors the manual toggle/restart paths.
-                    self._restart_timestamps.pop(module.name, None)
-                    continue
-                recent = self._recent_restart_count(module.name)
-                if recent < self.MAX_AUTO_RESTARTS:
-                    logger.info(
-                        f"Auto-restarting crashed module {module.name} "
-                        f"(attempt {recent + 1}/{self.MAX_AUTO_RESTARTS}"
-                        f" in {self.RESTART_WINDOW_SECONDS // 60}min window)"
-                    )
-                    if not self.manager.restart(module):
-                        continue  # Shutdown cancelled this restart.
-                    self._record_restart(module.name)
+            try:
+                for module in self.manager.recover_modules():
+                    logger.info("Recovered module %s", module.name)
                     self.showMessage(
                         "ActivityWatch",
-                        f"Module {module.name} crashed and was auto-restarted",
+                        f"Module {module.name} was restarted after a failure",
                         QSystemTrayIcon.MessageIcon.Warning,
                         5000,
                     )
-                else:
-                    logger.warning(
-                        f"Module {module.name} exceeded max auto-restarts "
-                        f"({self.MAX_AUTO_RESTARTS})"
-                    )
-                    show_module_failed_dialog(module)
-                    module.stop()
-
-            QtCore.QTimer.singleShot(5000, check_module_status)
+            except Exception:
+                logger.exception("Module recovery poll failed")
+            finally:
+                QtCore.QTimer.singleShot(5000, check_module_status)
 
         QtCore.QTimer.singleShot(5000, check_module_status)
 
@@ -644,8 +567,6 @@ class TrayIcon(QSystemTrayIcon):
         through ``Module.start``/``stop`` directly and never touch the config.
         """
         enabled = self.manager.toggle(module)
-        # Reset auto-restart timestamps on manual toggle
-        self._restart_timestamps.pop(module.name, None)
         if not self.persist_toggles:
             return
         if self.manager.resolve(module.name) is not module:
@@ -677,7 +598,7 @@ class TrayIcon(QSystemTrayIcon):
 
             ac.setData(module)
             ac.setCheckable(True)
-            ac.setChecked(module.is_alive())
+            ac.setChecked(self.manager.wants_running(module) or module.is_alive())
 
         for location, modules in [
             ("bundled", self.manager.modules_bundled),

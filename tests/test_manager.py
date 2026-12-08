@@ -708,7 +708,6 @@ class TestServerDependentAutostart:
                 else:
                     tray = SimpleNamespace(
                         manager=mgr, testing=True, persist_toggles=False,
-                        _restart_timestamps={},
                     )
                     TrayIcon._on_module_clicked(tray, sync)
                     if manual_action == "tray_stop":

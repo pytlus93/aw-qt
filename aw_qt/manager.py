@@ -20,6 +20,7 @@ import aw_core.dirs
 import platformdirs
 
 from .config import child_environment
+from .recovery import ModuleRecovery
 from .wayland import WAYLAND_WATCHER  # noqa: F401 - retained for existing imports
 from .wayland import (
     WAYLAND_WATCHERS,
@@ -786,6 +787,7 @@ class Manager:
         # Names claimed for spawn so two callers cannot both Popen after
         # releasing _notify_lock.
         self._starting: Dict[str, Tuple[Module, object]] = {}
+        self._recovery = ModuleRecovery()
 
         self.discover_modules()
 
@@ -838,24 +840,23 @@ class Manager:
             return None
         module = self.resolve(module_name)
         if module is None:
-            logger.error(
-                "Manager tried to start nonexistent module %s", module_name
-            )
+            logger.error("Manager tried to start nonexistent module %s", module_name)
             return None
         if module.is_alive() or module.name in self._starting:
             return None
+        self._recovery.request(module)
         request = (module, object())
         self._starting[module.name] = request
         return module, request
 
-    def _spawn_claimed(self, claim: Optional[Tuple[Module, object]]) -> None:
+    def _spawn_claimed(self, claim: Optional[Tuple[Module, object]]) -> bool:
         """Prepare outside ``_notify_lock``; serialize spawn and publication."""
         if claim is None:
-            return
+            return False
         module, request = claim
         with self._notify_lock:
             if self._starting.get(module.name) is not request or self._shutting_down:
-                return
+                return False
 
         @contextmanager
         def launch_guard():
@@ -872,18 +873,43 @@ class Manager:
                 finally:
                     # A main-thread signal handler may reenter the RLock while
                     # Popen is running. Retire a handle published after that stop.
-                    if allowed and (
-                        self._shutting_down
-                        or self._starting.get(module.name) is not request
-                    ) and module.started:
+                    if (
+                        allowed
+                        and (
+                            self._shutting_down
+                            or self._starting.get(module.name) is not request
+                        )
+                        and module.started
+                    ):
                         module.stop()
 
+        spawned = False
         try:
             module.start(self.testing, launch_guard=launch_guard)
+        except Exception:
+            with self._notify_lock:
+                if (
+                    self._starting.get(module.name) is request
+                    and not self._shutting_down
+                    and self._recovery.wanted(module)
+                ):
+                    self._recovery.failed(module)
+            raise
+        else:
+            with self._notify_lock:
+                if (
+                    self._starting.get(module.name) is request
+                    and module.started
+                    and not self._shutting_down
+                    and self._recovery.wanted(module)
+                ):
+                    self._recovery.healthy(module)
+                    spawned = True
         finally:
             with self._notify_lock:
                 if self._starting.get(module.name) is request:
                     self._starting.pop(module.name, None)
+        return spawned
 
     def start(self, module_name: str) -> None:
         with self._notify_lock:
@@ -914,18 +940,81 @@ class Manager:
         except Exception:
             logger.exception(f"Failed to launch module {claim[0].name}")
 
+    def _claim_restart_locked(self, module: Module) -> Optional[Tuple[Module, object]]:
+        """Retire the old child and claim a restart under the shutdown lock."""
+        if self._shutting_down:
+            return None
+        self._pending_autostart.pop(module.name, None)
+        self._starting.pop(module.name, None)
+        module.stop()
+        # stop() may be interrupted by a reentrant shutdown/explicit stop.
+        if self._shutting_down or not self._recovery.wanted(module):
+            return None
+        request = (module, object())
+        self._starting[module.name] = request
+        return module, request
+
     def restart(self, module: Module) -> bool:
-        """Restart the selected copy through the same shutdown-safe launch guard."""
+        """An explicit restart also resets the retry delay."""
         with self._notify_lock:
             if self._shutting_down:
                 return False
-            self._pending_autostart.pop(module.name, None)
-            self._starting.pop(module.name, None)
-            module.stop()
-            request = (module, object())
-            self._starting[module.name] = request
-        self._spawn_claimed((module, request))
+            self._recovery.request(module)
+            claim = self._claim_restart_locked(module)
+        self._spawn_claimed(claim)
         return module.started
+
+    def wants_running(self, module: Module) -> bool:
+        """Whether the manager is keeping this module running, including retries."""
+        with self._notify_lock:
+            return self._recovery.wanted(module)
+
+    def recover_modules(self) -> List[Module]:
+        """Retry requested modules through the normal guarded spawn path.
+
+        Each module is isolated: a bad health check or launch must not abandon
+        the rest. No persistent autostart setting is written by recovery.
+        """
+        recovered = []
+        for module in self.modules:
+            try:
+                with self._notify_lock:
+                    if self._shutting_down:
+                        break
+                    if module.name in self._starting:
+                        continue
+                    if not self._recovery.wanted(module):
+                        continue
+                    if module.is_alive():
+                        self._recovery.healthy(module)
+                        continue
+                    if module.exited_cleanly():
+                        module.clear_exited_process()
+                        self._recovery.forget(module)
+                        continue
+                    if not self._recovery.due(module):
+                        continue
+                    self._recovery.launching(module)
+                    claim = self._claim_restart_locked(module)
+                spawned = self._spawn_claimed(claim)
+                with self._notify_lock:
+                    if (
+                        spawned
+                        and module.started
+                        and self._recovery.wanted(module)
+                        and not self._shutting_down
+                    ):
+                        recovered.append(module)
+            except Exception:
+                with self._notify_lock:
+                    if (
+                        not self._shutting_down
+                        and self._recovery.wanted(module)
+                        and not self._recovery.waiting(module)
+                    ):
+                        self._recovery.failed(module)
+                logger.exception("Unable to recover module %s; will retry", module.name)
+        return recovered
 
     def toggle(self, module: Module) -> bool:
         """Apply a tray choice to the selected copy, cancelling deferred startup."""
@@ -933,9 +1022,11 @@ class Manager:
             self._pending_autostart.pop(module.name, None)
             if self._shutting_down:
                 return module.started
-            if module.is_alive():
+            if module.is_alive() or self._recovery.wanted(module):
                 # Commit to Stop: re-running toggle could observe an expired
                 # external-listener cache and enter Start under this lock.
+                self._starting.pop(module.name, None)
+                self._recovery.forget(module)
                 module.stop()
                 return False
             # Tray starts run synchronously, so a preparing claim belongs to
@@ -944,6 +1035,7 @@ class Manager:
             self._starting.pop(module.name, None)
             if module.started:
                 module.stop()  # Clean up an exited process before restarting.
+            self._recovery.request(module)
             request = (module, object())
             self._starting[module.name] = request
         self._spawn_claimed((module, request))
@@ -962,7 +1054,9 @@ class Manager:
         # On Wayland, transparently swap aw-watcher-window / aw-watcher-afk for
         # aw-watcher-window-wayland before validating the final list.
         available_names = {m.name for m in self.modules}
-        autostart_modules = _apply_wayland_substitutions(autostart_modules, available_names)
+        autostart_modules = _apply_wayland_substitutions(
+            autostart_modules, available_names
+        )
 
         # We only want to autostart modules that are both in found modules and are asked to autostart.
         for name in autostart_modules:
@@ -1057,7 +1151,9 @@ class Manager:
                     logger.info(f"{NOTIFY_MODULE} enabled in settings, starting")
                     module = self._start_notify_locked()
                 else:
-                    logger.info(f"{NOTIFY_MODULE} not enabled in settings, not starting")
+                    logger.info(
+                        f"{NOTIFY_MODULE} not enabled in settings, not starting"
+                    )
                     module = None
             self._spawn_claimed(module)
 
@@ -1071,6 +1167,7 @@ class Manager:
             self._starting.pop(module_name, None)
             for m in self.modules:
                 if m.name == module_name:
+                    self._recovery.forget(m)
                     m.stop()
                     break
             else:
@@ -1109,12 +1206,15 @@ class Manager:
             self._starting.pop(NOTIFY_MODULE, None)
             self._pending_autostart.pop(NOTIFY_MODULE, None)
             for m in self.modules:
-                if m.name == NOTIFY_MODULE and m.started:
-                    m.stop()
+                if m.name == NOTIFY_MODULE:
+                    self._recovery.forget(m)
+                    if m.started:
+                        m.stop()
 
     def stop_all(self) -> None:
         with self._notify_lock:
             self._shutting_down = True
+            self._recovery.clear()
             self._starting.clear()
             self._pending_autostart.clear()
             for module in filter(lambda m: m.is_alive(), self.modules):

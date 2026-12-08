@@ -1,9 +1,7 @@
 """Exercise the tray's scheduled crash-detection callback without a Qt event loop."""
 
 import subprocess
-import time
 from contextlib import ExitStack
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
@@ -14,7 +12,7 @@ from aw_qt.manager import Manager, Module
 from aw_qt.trayicon import TrayIcon
 
 
-def make_tray(module, manager, timestamps=None):
+def make_tray(module, manager):
     """Build a TrayIcon stand-in carrying the attributes _build_rootmenu uses."""
     tray = SimpleNamespace(
         manager=manager,
@@ -29,12 +27,7 @@ def make_tray(module, manager, timestamps=None):
         _refresh_support_action=MagicMock(),
         setContextMenu=MagicMock(),
         showMessage=MagicMock(),
-        _restart_timestamps=dict(timestamps or {}),
-        MAX_AUTO_RESTARTS=TrayIcon.MAX_AUTO_RESTARTS,
-        RESTART_WINDOW_SECONDS=TrayIcon.RESTART_WINDOW_SECONDS,
     )
-    tray._recent_restart_count = partial(TrayIcon._recent_restart_count, tray)
-    tray._record_restart = partial(TrayIcon._record_restart, tray)
     return tray
 
 
@@ -42,7 +35,9 @@ def enter_tray_patches(stack, module):
     """Enter the Qt and aw-notify surfaces _build_rootmenu touches."""
     stack.enter_context(patch("aw_qt.trayicon.QMenu"))
     stack.enter_context(patch("aw_qt.trayicon.QIcon"))
-    stack.enter_context(patch("aw_qt.trayicon.autostart.is_supported", return_value=False))
+    stack.enter_context(
+        patch("aw_qt.trayicon.autostart.is_supported", return_value=False)
+    )
     stack.enter_context(patch("aw_qt.trayicon.read_notify_enabled", return_value=False))
 
     def start(testing, launch_guard):
@@ -54,9 +49,7 @@ def enter_tray_patches(stack, module):
 
     stack.enter_context(patch.object(module, "start", side_effect=start))
     stack.enter_context(patch.object(module, "stop", wraps=module.stop))
-    single_shot = stack.enter_context(
-        patch("aw_qt.trayicon.QtCore.QTimer.singleShot")
-    )
+    single_shot = stack.enter_context(patch("aw_qt.trayicon.QtCore.QTimer.singleShot"))
     return single_shot
 
 
@@ -82,6 +75,8 @@ def make_manager(module):
     with patch.object(Manager, "discover_modules"):
         manager = Manager(testing=True)
     manager.modules = [module]
+    manager._recovery.request(module)
+    manager._recovery.clock = lambda: 0
     return manager
 
 
@@ -96,17 +91,19 @@ def test_status_check_only_restarts_crashes(returncode):
         TrayIcon._build_rootmenu(tray)
         check_status = scheduled_status_callback(single_shot)
         check_status()
+        if returncode != 0:
+            module.start.assert_not_called()
+            manager._recovery.clock = lambda: 5
+            check_status()
 
         if returncode == 0:
             module.start.assert_not_called()
             module.stop.assert_not_called()
             tray.showMessage.assert_not_called()
-            assert tray._restart_timestamps == {}
         else:
             module.stop.assert_called_once_with()
             module.start.assert_called_once_with(True, launch_guard=ANY)
             tray.showMessage.assert_called_once()
-            assert tray._recent_restart_count(module.name) == 1
 
         assert module.started is (returncode != 0)
         if returncode == 0:
@@ -120,31 +117,18 @@ def test_status_check_only_restarts_crashes(returncode):
         assert module.start.call_count == (0 if returncode == 0 else 1)
 
 
-def test_clean_exit_resets_restart_history():
-    """A clean exit ends the crash episode.
-
-    If the restart history survived a clean exit, a module that had already
-    used its auto-restart budget would, on its next single crash, look like a
-    repeated failure and be stopped instead of restarted.
-    """
-    module, _process = make_module("aw-notify", 0)
+def test_clean_exit_clears_pending_retry():
+    module, _ = make_module("aw-notify", 0)
     manager = make_manager(module)
-    now = time.monotonic()
-    tray = make_tray(
-        module,
-        manager,
-        timestamps={module.name: [now] * TrayIcon.MAX_AUTO_RESTARTS},
-    )
-    assert tray._recent_restart_count(module.name) == TrayIcon.MAX_AUTO_RESTARTS
-
+    manager._recovery.request(module)
+    manager._recovery.failed(module)
+    tray = make_tray(module, manager)
     with ExitStack() as stack:
         single_shot = enter_tray_patches(stack, module)
         TrayIcon._build_rootmenu(tray)
         scheduled_status_callback(single_shot)()
-
-        assert tray._restart_timestamps.get(module.name) is None
+        assert not manager._recovery.wanted(module)
         module.start.assert_not_called()
-    assert tray._recent_restart_count(module.name) == 0
 
 
 @pytest.mark.parametrize("checked", [False, True])
@@ -183,37 +167,49 @@ def test_notify_toggle_retains_only_saved_state_when_refresh_fails(
     assert app is not None
 
 
-@pytest.mark.parametrize("manual", [False, True])
-def test_restart_callback_does_not_start_after_shutdown(manual):
+def test_recovery_callback_keeps_polling_after_error():
     module, _ = make_module("aw-watcher-afk", 1)
     manager = make_manager(module)
-    now = time.monotonic()
-    tray = make_tray(
-        module, manager,
-        timestamps={module.name: [now] * TrayIcon.MAX_AUTO_RESTARTS} if manual else None,
-    )
+    tray = make_tray(module, manager)
     with ExitStack() as stack:
         single_shot = enter_tray_patches(stack, module)
-        stack.enter_context(patch("aw_qt.trayicon.QMessageBox"))
-        button = stack.enter_context(patch("aw_qt.trayicon.QPushButton"))
         TrayIcon._build_rootmenu(tray)
-        check_status = scheduled_status_callback(single_shot)
-        if manual:
-            check_status()
-            restart = button.return_value.clicked.connect.call_args.args[0]
-            manager.stop_all()
-            restart()
-        else:
-            original = manager.get_unexpected_stops
+        callback = scheduled_status_callback(single_shot)
+        single_shot.reset_mock()
+        stack.enter_context(
+            patch.object(
+                manager, "recover_modules", side_effect=RuntimeError("synthetic")
+            )
+        )
+        callback()
+        single_shot.assert_called_once_with(5000, callback)
+        module.start.assert_not_called()
 
-            def shutdown_after_snapshot():
-                modules = original()
-                manager.stop_all()  # Signal handler interrupted the callback.
-                return modules
 
-            stack.enter_context(patch.object(
-                manager, "get_unexpected_stops", side_effect=shutdown_after_snapshot
-            ))
-            check_status()
+def test_recovery_callback_does_not_start_after_shutdown():
+    module, _ = make_module("aw-watcher-afk", 1)
+    manager = make_manager(module)
+    tray = make_tray(module, manager)
+    with ExitStack() as stack:
+        single_shot = enter_tray_patches(stack, module)
+        TrayIcon._build_rootmenu(tray)
+        callback = scheduled_status_callback(single_shot)
+        callback()  # Observe crash, schedule retry.
+        manager._recovery.clock = lambda: 5
+        manager.stop_all()
+        callback()
         module.start.assert_not_called()
         assert not manager._starting
+
+
+def test_module_menu_keeps_pending_retry_checked():
+    module, _ = make_module("aw-watcher-afk", 1)
+    module.started = False
+    manager = make_manager(module)
+    manager._recovery.failed(module)
+    tray = make_tray(module, manager)
+    menu = MagicMock()
+    entry = MagicMock()
+    menu.addAction.side_effect = [MagicMock(), entry, MagicMock()]
+    TrayIcon._build_modulemenu(tray, menu)
+    entry.setChecked.assert_called_once_with(True)

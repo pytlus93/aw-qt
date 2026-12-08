@@ -323,7 +323,6 @@ class TestTrayClick:
             testing=False,
             profile=DEFAULT_PROFILE,
             persist_toggles=persist_toggles,
-            _restart_timestamps={"aw-watcher-afk": [1.0]},
         )
         return fake, lambda module: TrayIcon._on_module_clicked(fake, module)
 
@@ -340,7 +339,6 @@ class TestTrayClick:
         with patch("aw_qt.trayicon.persist_module_autostart") as persist:
             click(module)
         persist.assert_called_once_with("aw-watcher-afk", False, DEFAULT_PROFILE)
-        assert "aw-watcher-afk" not in fake._restart_timestamps
 
     @pytest.mark.parametrize("watcher", ["aw-watcher-window-wayland", "aw-awatcher"])
     def test_wayland_stop_stays_disabled_after_reload(self, watcher, monkeypatch):
@@ -433,7 +431,7 @@ class TestTrayClick:
         persist.assert_not_called()
 
     @pytest.mark.parametrize("name", ["aw-sync", "aw-notify"])
-    def test_click_starts_preparing_background_module_and_persists_enabled(self, name):
+    def test_click_cancels_preparing_background_module_and_persists_disabled(self, name):
         module = Module(name, Path("/bundled") / name, "bundled")
         fake, click = self._tray(True, [module])
         with fake.manager._notify_lock:
@@ -443,12 +441,15 @@ class TestTrayClick:
         assert old_claim is not None
         assert not module.started
         with patch("aw_qt.trayicon.persist_module_autostart") as persist:
+            # A requested module is now checked even while its launch is pending.
+            assert fake.manager.wants_running(module)
             click(module)
-            assert module.started and module.is_alive()
-            persist.assert_called_once_with(name, True, DEFAULT_PROFILE)
+            assert not module.started and not module.is_alive()
+            persist.assert_called_once_with(name, False, DEFAULT_PROFILE)
         fake.manager._spawn_claimed(old_claim)
-        self.spawned.assert_called_once()
+        self.spawned.assert_not_called()
         assert not fake.manager._starting
+        assert not fake.manager.wants_running(module)
 
     def test_system_copy_shadowed_by_bundled_is_not_persisted(self):
         bundled = self._module("bundled")
